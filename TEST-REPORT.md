@@ -1,0 +1,122 @@
+# ticket-gateway 测试报告
+
+测试日期：2026-12-31（Asia/Shanghai）  
+套件版本：1.0.0  
+frp 版本：0.73.0（2026-12-29 发布）
+
+## 结论摘要
+
+| 项目 | 结果 |
+|---|---|
+| frp 官方下载链接能否下载到真实文件 | **通过**：linux_amd64、linux_arm64 两个安装脚本依赖的包均实际下载，HTTP 200，SHA-256 与官方 `frp_sha256_checksums.txt` 完全一致 |
+| 脚本语法 | **通过**：Bash 5.2.26 `bash -n` |
+| ShellCheck | **通过**：ShellCheck 0.10.0，`-x -S style`，无告警 |
+| 输入校验/配置解析单元测试 | **通过** |
+| frp 配置字段校验 | **通过**：用实际 frp 0.73.0 的 `frps verify` / `frpc verify` 校验生产模板 |
+| Nginx → frps ← frpc → 模拟工单站点的端到端测试 | **通过**：GET 200；提交 2,097,525 字节 multipart（含 2 MiB 附件），HTTP 201，接收字节完全一致 |
+| 在真实公网云服务器 + 真实离线服务器上完整跑 `cloud-install.sh` / `offline-install.sh` | **未执行**：本会话没有你的服务器访问权限；apt、systemd、certbot、DNS/安全组/ICP 及真实业务站点的最终验收需你按 README 执行 |
+
+## 1. 实际下载链接测试
+
+测试方法：在本机用 Git Bash 的 `curl -fL --retry ...` 跟随 GitHub 重定向，实际完整下载到临时目录，再用 `sha256sum` 对比官方发布校验文件。不是只发 HEAD 请求，也不是只查搜索结果。
+
+官方校验文件：
+
+`https://github.com/fatedier/frp/releases/download/v0.73.0/frp_sha256_checksums.txt`
+
+- HTTP 200，大小 1,645 字节
+- 文件 SHA-256：`5f78849055a034b634ba6f3272a628faf1eebe507e9bb7c2320944373d31f965`
+- 与 GitHub Release API 返回的资产 digest 一致
+
+| 实际下载的链接（脚本使用前两个） | 结果 | 下载字节数 | 计算的 SHA-256 | 与官方校验文件 |
+|---|---|---:|---|---|
+| `https://github.com/fatedier/frp/releases/download/v0.73.0/frp_0.73.0_linux_amd64.tar.gz` | HTTP 200 | 14,784,011 | `9fdf16309634dcee8ef9158de71384a923b7d0ddaa9a20bce86bcbab4d79a32e` | 一致 |
+| `https://github.com/fatedier/frp/releases/download/v0.73.0/frp_0.73.0_linux_arm64.tar.gz` | HTTP 200 | 13,129,054 | `c90ec4f6d315ec016f238b30057bf1040346b3d6105ac1e09e4ac350a9cd2efa` | 一致 |
+| `https://github.com/fatedier/frp/releases/download/v0.73.0/frp_0.73.0_windows_amd64.zip`（仅用于本机端到端测试） | HTTP 200 | 14,692,534 | `446f015639edb81cb8eb9da14b5f12801fa16f3e29b697f0961e269a120444c8` | 一致 |
+
+补充事实：
+
+- 解压后的 `frps`、`frpc` 运行 `--version` 均输出 `0.73.0`。
+- 测试中遇到过 GitHub 连接重置/超时；重试后下载成功、哈希正确。因此安装脚本使用 `curl --retry 5 --retry-all-errors --retry-delay 4`，并且支持 `--frp-cache DIR` 使用预下载包。
+- 官方下载链接可访问不等于你的云服务器所在网络一定能访问 GitHub。若你的网络受限，按 README“如果云服务器访问 GitHub 困难”操作；脚本仍会校验文件哈希。
+- 官方文档 `https://gofrp.org/en/docs/reference/server-configures/`、`client-configures/`、`common/`、`features/common/configure/` 在测试时均返回 HTTP 200，用于核对配置字段。
+
+## 2. 脚本静态检查
+
+环境：Git for Windows Bash 5.2.26；ShellCheck 0.10.0；另在已有 Ubuntu WSL 内复核 Linux Bash 语法。
+
+```
+bash -n ticket-gateway-kit/cloud-install.sh    -> OK
+bash -n ticket-gateway-kit/offline-install.sh  -> OK
+shellcheck -x -S style cloud-install.sh offline-install.sh -> 0 条告警
+Ubuntu WSL: bash -n cloud-install.sh && bash -n offline-install.sh -> OK
+```
+
+脚本内所有外部下载 URL 只有上表中的 linux_amd64、linux_arm64 两个 frp 压缩包；校验值写死在脚本中。离线端不下载任何外部文件。
+
+## 3. 输入校验与配置解析测试
+
+- 合法域名 `Tickets.Example.COM.` 被规范化为 `tickets.example.com` 并通过。
+- 带空格的域名、非法邮箱、带 `;rm` 的伪 CIDR 注入串、超出范围的附件大小均被拒绝。
+- 离线 `gateway-client.env` 正确解析版本、域名、端口和 64 位十六进制 token。
+- 未知配置字段、非法 token 被拒绝。
+
+## 4. frp 0.73.0 配置校验
+
+用下载并校验过的 frp 0.73.0 二进制执行：
+
+```
+frps verify -c frps.toml
+frps: the configuration file frps.toml syntax is ok
+
+frpc verify -c frpc.toml
+frpc: the configuration file frpc.toml syntax is ok
+```
+
+校验的字段包括：`maxPortsPerClient`、`allowPorts = [{ single = 7100 }]`、`auth.method/token`、`transport.tls.force`、`transport.maxPoolCount`、`loginFailExit`、`transport.tls.enable` 和 TCP 代理块。
+
+另外在 Ubuntu WSL 中直接运行了从 linux_amd64 压缩包解出的真实 `frps`/`frpc`：两者 `--version` 均为 `0.73.0`，对同一份生产模板执行 `verify` 均为 `syntax is ok`。`file` 检查确认 arm64 包中的 `frpc` 是静态链接的 ELF 64-bit AArch64 可执行文件。
+
+## 5. 端到端功能测试
+
+测试在 Windows 本机回环地址完成，两个测试端口分别替代生产中的 7000/7100：
+
+### 5.1 直接经过 frps/frpc
+
+链路：HTTP 测试客户端 → `frps.exe` :17000 → 加密隧道 ← `frpc.exe` → 模拟工单网站 :18080。
+
+- TLS 强制开启；frpc 使用与生产模板相同的配置结构，仅替换地址和端口。
+- `GET /`：HTTP 200，返回模拟网站首页。
+- `POST /ticket`：multipart 表单含标题 `Printer cannot scan` 和 2 MiB 附件，请求体 2,097,525 字节。
+- 结果：HTTP 201；模拟网站收到的请求体与发送的**逐字节一致**，能识别标题和附件内容；自定义 `Host`、`X-Real-IP`、`X-Forwarded-Proto` 头被转发到后端。
+
+### 5.2 加上 Nginx 反向代理
+
+链路：HTTP 测试客户端 → Nginx 1.30.9 :18081 → frps ← frpc → 模拟工单网站。
+
+- Nginx 使用与生产模板相同的 gzip、代理头、超时和 `proxy_request_buffering off` 指令；仅把监听端口、上游端口和日志路径改为测试值。
+- `GET /`：HTTP 200。
+- `POST /ticket`（同一份 2 MiB 附件）：HTTP 201，2,097,525 字节逐字节一致到达后端。
+- 测试客户端故意伪造 `X-Real-IP: 198.51.100.24`、`X-Forwarded-For: 203.0.113.99`、`X-Forwarded-Proto: https`；后端实际收到的是 Nginx 重写后的 `X-Real-IP: 127.0.0.1`、`X-Forwarded-For: 127.0.0.1`、`X-Forwarded-Proto: http`，证明客户端不能伪造这些代理头。
+- `Host` 保留为测试域名。
+
+测试程序生成的 `frps`/`frpc` 日志确认：`login to server success`、`start proxy success`，随后处理 GET/POST 连接。
+
+## 6. 未覆盖或需要你环境确认的部分
+
+以下内容**没有**声称已在本会话中于真实服务器执行：
+
+1. 云服务器上的 `apt-get` 安装、systemd 启动、UFW 规则和 Certbot 向 Let's Encrypt 申请真实证书。脚本已做语法与逻辑检查，配置通过 frp 和 Nginx 实际二进制验证，但公网证书签发需要真实域名和 80 端口。
+2. 真实离线服务器的 systemd 权限、SELinux/AppArmor 特例、实际网络路径、NAT 出口 IP 和安全组。本机 Bash 测试只验证了语法、输入逻辑和 frp/Nginx 数据面，不等同于在生产主机执行。
+3. 真实网站的登录、Cookie、CSRF、密码重置链接、WebSocket 等应用语义。端到端测试的模拟网站验证了 GET 和 multipart 工单上传链路。
+4. 50–60 个客户同时在线时的带宽/时延。带宽取决于云服务器公网出带宽、页面资源大小、缓存和同时访问峰值，必须在真实环境验证。
+5. Windows、CentOS/RHEL/openEuler、非 systemd 主机：当前脚本不声称支持，运行前会检查并拒绝不满足条件的系统。
+
+## 7. 上线判定
+
+安装脚本 exit 0 只代表“组件已就位”。最终应以以下四项同时满足为完成标准：
+
+- 云上 `ticket-frps`、`nginx` 为 active，证书有效且自动续期定时器正常。
+- 离线 `ticket-frpc` 为 active，日志出现 `login to server success`。
+- 手机蜂窝网络访问 `https://域名/` 正常、无证书警告。
+- 用真实账号提交一张带附件的测试工单，管理员后台能看到并下载该附件。
