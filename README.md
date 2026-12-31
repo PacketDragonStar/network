@@ -69,7 +69,7 @@ curl -I http://127.0.0.1:8080/
 
 ### 方式 A：云服务器能访问 GitHub（推荐）
 
-套件已发布到 GitHub，固定使用 `v1.0.0` 标签，避免以后更新造成命令行为变化：
+套件已发布到 GitHub，固定使用 `v1.0.1` 标签，避免以后更新造成命令行为变化：
 
 ```text
 https://github.com/PacketDragonStar/network
@@ -78,7 +78,7 @@ https://github.com/PacketDragonStar/network
 登录云服务器后直接执行：
 
 ```bash
-git clone --depth 1 --branch v1.0.0 \
+git clone --depth 1 --branch v1.0.1 \
   https://github.com/PacketDragonStar/network.git /root/ticket-gateway
 cd /root/ticket-gateway
 sudo bash cloud-install.sh \
@@ -87,21 +87,23 @@ sudo bash cloud-install.sh \
   --allow-cidr 203.0.113.10/32
 ```
 
-如果云服务器能下载 GitHub 文件但没有安装 git，也可以直接下载压缩包：
+如果云服务器能下载 GitHub 文件但没有安装 git，也可以直接下载仓库的版本归档（约 40 KB）：
 
 ```bash
+mkdir -p /root/ticket-gateway
 curl -fL \
-  https://raw.githubusercontent.com/PacketDragonStar/network/v1.0.0/ticket-gateway-kit.tar.gz \
-  -o /tmp/ticket-gateway-kit.tar.gz
-tar xzf /tmp/ticket-gateway-kit.tar.gz -C /root
-cd /root/ticket-gateway-kit
+  https://github.com/PacketDragonStar/network/archive/refs/tags/v1.0.1.tar.gz \
+  -o /tmp/ticket-gateway-v1.0.1.tar.gz
+tar xzf /tmp/ticket-gateway-v1.0.1.tar.gz \
+  --strip-components=1 -C /root/ticket-gateway
+cd /root/ticket-gateway
 sudo bash cloud-install.sh \
   --domain tickets.example.com \
   --email admin@example.com \
   --allow-cidr 203.0.113.10/32
 ```
 
-压缩包的 SHA-256 与套件文件校验值在仓库根目录的 `SHA256SUMS.txt` 中。无论采用哪种方式，云服务器仍须能访问 GitHub Releases 下载 frp 0.73.0（或按后文用 `--frp-cache` 提供预下载包）。
+套件文件校验值在仓库根目录的 `SHA256SUMS.txt` 中。无论采用哪种方式，云服务器仍须能访问 GitHub Releases 下载 frp 0.73.0（或按后文用 `--frp-cache` 提供预下载包）。
 
 ### 方式 B：手动上传套件
 
