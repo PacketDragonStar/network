@@ -1,6 +1,6 @@
 # ticket-gateway 一键部署套件
 
-版本：1.0.0  
+版本：1.0.2  
 测试记录：2026-12-31（详见同目录 `TEST-REPORT.md`）
 
 这套脚本把低配云服务器作为**公网 HTTPS 入口和加密反向隧道服务端**，离线服务器只主动向云服务器建立一条出站隧道。网站、数据库、工单和附件全部留在离线服务器，云端不保存业务数据。
@@ -23,9 +23,10 @@ ticket-frpc（frpc 0.73.0）
 
 **云服务器**
 
-- Debian 或 Ubuntu，systemd 正常运行，能使用 `apt-get`；不限制发行版版本号。
+- Debian 或 Ubuntu：使用 `cloud-install.sh`（Nginx + Certbot），需 systemd 正常运行，能使用 `apt-get`。
+- CentOS/RHEL 7 系（含 Rocky/AlmaLinux/RHEL 系）：使用 `cloud-install-centos7.sh`（frps + Caddy 静态二进制，证书自动签发）。脚本默认**不执行 yum**，因此不受 CentOS 7 官方源下线影响；只有 curl/tar 等基础命令缺失时才尝试 yum，并给出 vault 修复提示。
 - CPU 架构为 `x86_64/amd64` 或 `aarch64/arm64`。
-- 能访问 GitHub 下载 frp 0.73.0（若访问困难，见下面的 `--frp-cache`）。
+- 能访问 GitHub 下载 frp 0.73.0 和 Caddy 2.11.9（若访问困难，见 `--frp-cache` / `--caddy-cache`）。
 - 有 root 权限和云安全组管理权限。
 - 有一个域名，并已添加 **A 记录指向云服务器公网 IP**；申请证书前不要套 CDN 代理。
 - 中国大陆节点的域名通过 80/443 对外提供网站，通常需要先完成 ICP 备案，否则云厂商会拦截。境外节点要自行评估跨境时延和数据合规。
@@ -38,7 +39,7 @@ ticket-frpc（frpc 0.73.0）
 - 离线安装包自带 frpc 二进制，离线服务器无需 `apt`，也无需访问 GitHub。唯一需要的外网链路是到云服务器的隧道连接。
 - 本文假设离线网站回源协议是 HTTP。如果站点只提供 HTTPS，不要直接运行，需先调整回源方案。
 
-**当前不支持**：CentOS/RHEL/openEuler、非 systemd 系统、Windows 离线服务器、32 位 ARM。若你的环境不属于上述范围，应先把 OS/架构信息给我再改脚本。
+**当前不支持**：openEuler、非 systemd 系统、Windows 离线服务器、32 位 ARM。若你的环境不属于上述范围，应先把 OS/架构信息给我再改脚本。
 
 ## 上线前准备
 
@@ -67,9 +68,30 @@ curl -I http://127.0.0.1:8080/
 
 ## 第一步：云服务器安装
 
-### 方式 A：云服务器能访问 GitHub（推荐）
+**CentOS/RHEL 7 系（含 Rocky/AlmaLinux）专用的命令在 `cloud-install-centos7.sh`**，流程与下文完全一致，只需把命令名替换：
 
-套件已发布到 GitHub，固定使用 `v1.0.1` 标签，避免以后更新造成命令行为变化：
+```bash
+git clone --depth 1 --branch v1.0.2 \
+  https://github.com/PacketDragonStar/network.git /root/ticket-gateway
+cd /root/ticket-gateway
+sudo bash cloud-install-centos7.sh \
+  --domain tickets.example.com \
+  --email admin@example.com \
+  --allow-cidr 203.0.113.10/32
+```
+
+差异说明：
+
+- HTTPS 网关是 Caddy（不是 Nginx），证书由 Caddy 自动向 Let's Encrypt/ZeroSSL 申请并续期，**不需要 certbot**；失败排障用 `journalctl -u ticket-caddy -n 80 --no-pager`。
+- 本机防火墙用 firewalld 放行 http/https，并用 rich rule 把 7000 限制到 `--allow-cidr`。
+- 预下载缓存参数多了 `--caddy-cache`（目录里放 `caddy_2.11.9_linux_amd64.tar.gz` 和 `caddy_2.11.9_linux_arm64.tar.gz`），与 `--frp-cache` 用法相同。
+- systemd 服务是 `ticket-frps` 和 `ticket-caddy` 两个；`systemctl is-active ticket-frps ticket-caddy` 应输出两行 `active`。
+
+以下 Debian/Ubuntu 流程继续使用 `cloud-install.sh`：
+
+### 方式 A：云服务器能访问 GitHub（推荐，Debian/Ubuntu）
+
+套件已发布到 GitHub，固定使用 `v1.0.2` 标签，避免以后更新造成命令行为变化：
 
 ```text
 https://github.com/PacketDragonStar/network
@@ -78,7 +100,7 @@ https://github.com/PacketDragonStar/network
 登录云服务器后直接执行：
 
 ```bash
-git clone --depth 1 --branch v1.0.1 \
+git clone --depth 1 --branch v1.0.2 \
   https://github.com/PacketDragonStar/network.git /root/ticket-gateway
 cd /root/ticket-gateway
 sudo bash cloud-install.sh \
@@ -92,9 +114,9 @@ sudo bash cloud-install.sh \
 ```bash
 mkdir -p /root/ticket-gateway
 curl -fL \
-  https://github.com/PacketDragonStar/network/archive/refs/tags/v1.0.1.tar.gz \
-  -o /tmp/ticket-gateway-v1.0.1.tar.gz
-tar xzf /tmp/ticket-gateway-v1.0.1.tar.gz \
+  https://github.com/PacketDragonStar/network/archive/refs/tags/v1.0.2.tar.gz \
+  -o /tmp/ticket-gateway-v1.0.2.tar.gz
+tar xzf /tmp/ticket-gateway-v1.0.2.tar.gz \
   --strip-components=1 -C /root/ticket-gateway
 cd /root/ticket-gateway
 sudo bash cloud-install.sh \
@@ -105,7 +127,7 @@ sudo bash cloud-install.sh \
 
 套件文件校验值在仓库根目录的 `SHA256SUMS.txt` 中。无论采用哪种方式，云服务器仍须能访问 GitHub Releases 下载 frp 0.73.0（或按后文用 `--frp-cache` 提供预下载包）。
 
-### 方式 B：手动上传套件
+### 方式 B：手动上传套件（Debian/Ubuntu）
 
 把整个 `ticket-gateway-kit` 目录传到云服务器，例如在本地电脑的 PowerShell 中：
 
@@ -346,10 +368,11 @@ sudo rm -rf /etc/ticket-gateway
 | 文件 | 用途 |
 |---|---|
 | `cloud-install.sh` | 云服务器一键安装，需 root、systemd、apt；生成离线包 |
+| `cloud-install-centos7.sh` | CentOS/RHEL 7 系云服务器一键安装（frps + Caddy，默认不用 yum） |
 | `offline-install.sh` | 离线服务器一键安装，使用包内 frpc；不需 apt/外网下载 |
 | `OFFLINE-README.txt` | 随离线包分发的最简操作说明 |
 | `TEST-REPORT.md` | 下载链接、文件哈希、端到端测试和未覆盖项 |
 
-本套件不包含 frp 二进制本体；云安装时从 GitHub 官方 Release 下载并校验 SHA-256，然后把校验过的 frpc 放进离线包。这样离线服务器不需要访问 GitHub。
+本套件不包含 frp/Caddy 二进制本体；云安装时从 GitHub 官方 Release 下载并校验 SHA-256（Caddy 另做官方 SHA-512 交叉校验），然后把校验过的 frpc 放进离线包。这样离线服务器不需要访问 GitHub。
 
 测试边界、实际执行的命令结果见 `TEST-REPORT.md`。任何“一键脚本”都不能在未拿到你的服务器的情况下替你完成 DNS、安全组、ICP 备案和最终浏览器工单验收；这三步仍需按上面的步骤完成。
