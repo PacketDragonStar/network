@@ -1,9 +1,9 @@
 # ticket-gateway 一键部署套件
 
-版本：1.0.3  
+版本：1.1.0  
 测试记录：2026-12-31（详见同目录 `TEST-REPORT.md`）
 
-这套脚本把低配云服务器作为**公网 HTTPS 入口和加密反向隧道服务端**，离线服务器只主动向云服务器建立一条出站隧道。网站、数据库、工单和附件全部留在离线服务器，云端不保存业务数据。
+这套脚本把低配云服务器作为**公网入口和加密反向隧道服务端**，离线服务器只主动向云服务器建立一条出站隧道。网站、数据库、工单和附件全部留在离线服务器，云端不保存业务数据。支持两种公网入口：有域名时自动 HTTPS（https://域名）；**没有域名**时 CentOS 7 脚本支持直接 **http://公网IP:9002**（明文 HTTP）。
 
 ```text
 客户浏览器
@@ -19,6 +19,30 @@ ticket-frpc（frpc 0.73.0）
 离线服务器：现有网站 + 数据库 + 工单附件
 ```
 
+## 无域名：直接用 IP + 9002（CentOS 7）
+
+适用于 **CentOS/RHEL 7 系**、没有域名、客户用 `http://<云服务器公网IP>:9002` 访问。
+
+1. **云安全组**只放行：TCP `9002`（来源公网）、TCP `7000`（来源**仅**离线服务器出口 IP）、SSH 按原规则。**不需要** 80/443，也不需要 DNS。
+2. 在云服务器执行（若 `/root/ticket-gateway-v110` 已存在请先换一个新目录名）：
+
+```bash
+git clone --depth 1 --branch v1.1.0 \
+  https://github.com/PacketDragonStar/network.git /root/ticket-gateway-v110
+cd /root/ticket-gateway-v110
+sudo bash install.sh \
+  --ip-port 9002 \
+  --public-ip <云服务器公网IP> \
+  --allow-cidr <离线服务器出口公网IP>/32
+```
+
+`--public-ip` 必须填云服务器的**公网 IP**（不是 `ip addr` 里的内网 IP），脚本会拒绝 10.x/192.168.x 等内网地址。`--email`、`--domain` 都不需要。附件上限仍可用 `--max-body-mb` 指定，默认 20 MB。
+
+3. 安装成功的标志是终端显示 `http://<公网IP>:9002`，且 `systemctl is-active ticket-frps ticket-caddy` 输出两行 `active`。云上会生成 `/root/ticket-gateway-bundle/offline-bundle.tar.gz`，离线服务器的安装步骤与下文“第二步”完全相同（离线脚本会自动识别为 `http://IP:9002` 并做公网自检）。
+4. 用手机 4G/5G 打开 `http://<公网IP>:9002/`，完成登录、提交带附件工单的验收。
+
+> **安全警告：IP + 9002 模式是明文 HTTP，没有可信 HTTPS 证书。** 客户的登录密码、Cookie、工单内容和附件会以明文经过公网，存在被截获的风险；仅建议用于低敏感数据或可信客户。隧道段（离线服务器 ↔ 云端 frp）仍然是 TLS 加密的，但浏览器 ↔ 云端这一段没有加密。绑定域名后改用 `--domain` 模式即可获得自动 HTTPS。
+
 ## 适用条件
 
 **云服务器**
@@ -28,7 +52,7 @@ ticket-frpc（frpc 0.73.0）
 - CPU 架构为 `x86_64/amd64` 或 `aarch64/arm64`。
 - 能访问 GitHub 下载 frp 0.73.0 和 Caddy 2.11.9（若访问困难，见 `--frp-cache` / `--caddy-cache`）。
 - 有 root 权限和云安全组管理权限。
-- 有一个域名，并已添加 **A 记录指向云服务器公网 IP**；申请证书前不要套 CDN 代理。
+- 有域名时：域名已添加 **A 记录指向云服务器公网 IP**；申请证书前不要套 CDN 代理。没有域名：仅 CentOS 7 脚本支持 `--ip-port 9002 --public-ip <公网IP>` 的明文 HTTP 模式（见上一节）。
 - 中国大陆节点的域名通过 80/443 对外提供网站，通常需要先完成 ICP 备案，否则云厂商会拦截。境外节点要自行评估跨境时延和数据合规。
 
 **离线服务器**
@@ -41,7 +65,7 @@ ticket-frpc（frpc 0.73.0）
 
 **当前不支持**：openEuler、非 systemd 系统、Windows 离线服务器、32 位 ARM。若你的环境不属于上述范围，应先把 OS/架构信息给我再改脚本。
 
-## 上线前准备
+## 上线前准备（有域名 HTTPS 模式；无域名请跳过 DNS 和 80/443）
 
 1. 添加 DNS：`tickets.example.com` 的 A 记录指向云服务器公网 IP，等待生效。
 2. 云安全组入站规则：
@@ -71,12 +95,12 @@ curl -I http://127.0.0.1:8080/
 **推荐入口是 `install.sh`**：它自动识别系统——Debian/Ubuntu 转到 `cloud-install.sh`（Nginx + Certbot），CentOS/RHEL 7 系转到 `cloud-install-centos7.sh`（frps + Caddy），两个平台的命令完全相同。
 
 > **如果你看到过这个报错：`本脚本仅支持 Debian/Ubuntu；当前系统：CentOS Linux 7 (Core)`**  
-> 原因是运行了 Debian 版的 `cloud-install.sh`，或者本地还是旧版本（没有 CentOS 7 脚本）。先更新到 v1.0.3（见下方命令），然后统一使用 `install.sh` 即可。仓库解开后所有文件都在 `/root/ticket-gateway/` 下，**没有** `ticket-gateway-kit` 子目录。
+> 原因是运行了 Debian 版的 `cloud-install.sh`，或者本地还是旧版本（没有 CentOS 7 脚本）。先更新到 v1.1.0（见下方命令），然后统一使用 `install.sh` 即可。仓库解开后所有文件都在 `/root/ticket-gateway/` 下，**没有** `ticket-gateway-kit` 子目录。
 
 登录云服务器后执行：
 
 ```bash
-git clone --depth 1 --branch v1.0.3 \
+git clone --depth 1 --branch v1.1.0 \
   https://github.com/PacketDragonStar/network.git /root/ticket-gateway
 cd /root/ticket-gateway
 sudo bash install.sh \
@@ -97,9 +121,9 @@ sudo bash install.sh \
 ```bash
 mkdir -p /root/ticket-gateway
 curl -fL \
-  https://github.com/PacketDragonStar/network/archive/refs/tags/v1.0.3.tar.gz \
-  -o /tmp/ticket-gateway-v1.0.3.tar.gz
-tar xzf /tmp/ticket-gateway-v1.0.3.tar.gz \
+  https://github.com/PacketDragonStar/network/archive/refs/tags/v1.1.0.tar.gz \
+  -o /tmp/ticket-gateway-v1.1.0.tar.gz
+tar xzf /tmp/ticket-gateway-v1.1.0.tar.gz \
   --strip-components=1 -C /root/ticket-gateway
 cd /root/ticket-gateway
 sudo bash install.sh \
@@ -241,6 +265,7 @@ journalctl -u ticket-frpc -n 30 --no-pager
 不要只看安装脚本 exit code。请用**手机 4G/5G 网络**（不要用服务器本身或公司 WiFi，避免内网 DNS/缓存影响判断）：
 
 1. 打开 `https://tickets.example.com/`，确认浏览器地址栏是有效 HTTPS、无证书警告。
+   （无域名 IP+9002 模式则改为打开 `http://<云服务器公网IP>:9002/`，并接受明文 HTTP 的风险。）
 2. 登录客户账号，确认登录跳转、退出、找回密码链接仍停留在公网域名。
 3. 新建一张工单，填写文字并上传附件，点击提交。
 4. 确认页面提示提交成功；用管理员账号在后台看到这张工单和附件，附件能下载打开。

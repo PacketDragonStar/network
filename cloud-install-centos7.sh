@@ -2,7 +2,10 @@
 #
 # ticket-gateway / cloud-install-centos7.sh
 #
-# CentOS/RHEL 7 云服务器端一键安装：frps 加密反向隧道入口 + Caddy HTTPS 反向代理。
+# CentOS/RHEL 7 云服务器端一键安装：frps 加密反向隧道入口 + Caddy 反向代理。
+# 两种公网入口：
+#   1) 有域名：Caddy 自动申请 HTTPS 证书，入口 https://域名
+#   2) 没有域名：使用 IP + 端口（默认示例 9002，明文 HTTP），入口 http://公网IP:9002
 #
 # 为什么用 Caddy 而不是 Nginx+Certbot：
 #   CentOS 7 已停止维护（2024-06），yum 仓库多数已失效；Caddy 是单个静态二进制，
@@ -12,7 +15,7 @@
 # 安装后会生成 /root/ticket-gateway-bundle/offline-bundle.tar.gz，
 # 把它拷到离线服务器运行里边的 offline-install.sh。
 #
-# 版本：1.0.1（CentOS 7 专用）
+# 版本：1.1.0（CentOS 7 专用，支持 IP+端口模式）
 
 set -Eeuo pipefail
 export LC_ALL=C
@@ -41,6 +44,13 @@ readonly BUNDLE_NAME="offline-bundle.tar.gz"
 
 DOMAIN=""
 EMAIL=""
+IP_PORT=""
+PUBLIC_IP=""
+MODE=""
+ACCESS_HOST=""
+ACCESS_SCHEME=""
+ACCESS_PORT=""
+ACCESS_URL=""
 ALLOW_CIDR=""
 MAX_BODY_MB="20"
 FRP_CACHE_DIR=""
@@ -66,13 +76,25 @@ usage() {
   cat <<'EOF'
 用法（在 CentOS/RHEL 7 云服务器上以 root 执行）：
 
+  # 有域名（自动 HTTPS）：
   sudo bash cloud-install-centos7.sh \
     --domain tickets.example.com --email admin@example.com \
     --allow-cidr 203.0.113.10/32
 
-必填：
+  # 没有域名（IP + 端口，明文 HTTP）：
+  sudo bash cloud-install-centos7.sh \
+    --ip-port 9002 --public-ip 1.2.3.4 \
+    --allow-cidr 203.0.113.10/32
+
+域名模式必填：
   --domain 域名           已设置 A 记录指向本云服务器的公网 IP（不要套 CDN 代理）
   --email  邮箱           证书自动签发的 ACME 账户邮箱
+
+IP+端口模式必填：
+  --ip-port 端口          公网访问端口，例如 9002（1024-65535）
+  --public-ip IPv4        本云服务器公网 IP（客户在浏览器访问 http://该IP:端口）
+                          IP 模式为明文 HTTP，无可信 HTTPS 证书；登录密码、工单内容
+                          会以明文经公网传输，仅适用于低敏感数据或可信客户。
 
 可选：
   --allow-cidr CIDR       离线服务器的公网出口 IP/CIDR；本机 firewalld 启用时
@@ -109,6 +131,14 @@ parse_args() {
         need_value "$1" "$#"; EMAIL="$2"; shift 2 ;;
       --email=*)
         EMAIL="${1#*=}"; shift ;;
+      --ip-port)
+        need_value "$1" "$#"; IP_PORT="$2"; shift 2 ;;
+      --ip-port=*)
+        IP_PORT="${1#*=}"; shift ;;
+      --public-ip)
+        need_value "$1" "$#"; PUBLIC_IP="$2"; shift 2 ;;
+      --public-ip=*)
+        PUBLIC_IP="${1#*=}"; shift ;;
       --allow-cidr)
         need_value "$1" "$#"; ALLOW_CIDR="$2"; shift 2 ;;
       --allow-cidr=*)
@@ -134,6 +164,13 @@ parse_args() {
 }
 
 prompt_missing() {
+  if [[ -n "$IP_PORT" ]]; then
+    if [[ -z "$PUBLIC_IP" ]]; then
+      [[ -t 0 ]] || die "缺少 --public-ip；非交互执行请显式传入（云服务器公网 IP）"
+      read -r -p "云服务器公网 IP: " PUBLIC_IP
+    fi
+    return 0
+  fi
   if [[ -z "$DOMAIN" ]]; then
     [[ -t 0 ]] || die "缺少 --domain；非交互执行请显式传入参数"
     read -r -p "公网域名（例如 tickets.example.com）: " DOMAIN
@@ -145,13 +182,42 @@ prompt_missing() {
 }
 
 validate_inputs() {
-  DOMAIN="$(printf '%s' "$DOMAIN" | tr '[:upper:]' '[:lower:]')"
-  DOMAIN="${DOMAIN%.}"
-  [[ ${#DOMAIN} -le 253 ]] || die "域名过长"
-  [[ "$DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] \
-    || die "域名格式不正确：$DOMAIN"
-  [[ "$EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$ ]] \
-    || die "邮箱格式不正确：$EMAIL"
+  if [[ -n "$IP_PORT" ]]; then
+    MODE="ip"
+    [[ -z "$DOMAIN" ]] || die "不能同时指定 --ip-port 和 --domain"
+    [[ "$IP_PORT" =~ ^[1-9][0-9]*$ ]] || die "--ip-port 必须是数字"
+    (( IP_PORT >= 1024 && IP_PORT <= 65535 )) || die "--ip-port 必须在 1024-65535 之间（例如 9002）"
+    (( IP_PORT != 7000 && IP_PORT != 7100 )) || die "--ip-port 不能与隧道端口 7000/7100 冲突"
+    [[ "$PUBLIC_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] \
+      || die "--public-ip 必须是 IPv4 地址，例如 1.2.3.4"
+    local o1 o2 o3 o4 octet
+    IFS=. read -r o1 o2 o3 o4 <<< "$PUBLIC_IP"
+    for octet in "$o1" "$o2" "$o3" "$o4"; do
+      (( 10#$octet <= 255 )) || die "--public-ip 不是合法 IPv4：$PUBLIC_IP"
+    done
+    case "$PUBLIC_IP" in
+      10.*|127.*|192.168.*|169.254.*|0.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*)
+        die "--public-ip 是内网/保留地址（$PUBLIC_IP），客户无法从公网访问；请填写云服务器公网 IP" ;;
+    esac
+    ACCESS_HOST="$PUBLIC_IP"
+    ACCESS_SCHEME="http"
+    ACCESS_PORT="$IP_PORT"
+    ACCESS_URL="http://${PUBLIC_IP}:${IP_PORT}"
+  else
+    MODE="domain"
+    [[ -z "$PUBLIC_IP" ]] || die "使用 --public-ip 时必须同时指定 --ip-port（例如 --ip-port 9002）"
+    DOMAIN="$(printf '%s' "$DOMAIN" | tr '[:upper:]' '[:lower:]')"
+    DOMAIN="${DOMAIN%.}"
+    [[ ${#DOMAIN} -le 253 ]] || die "域名过长"
+    [[ "$DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] \
+      || die "域名格式不正确：$DOMAIN（没有域名请用 --ip-port 9002 --public-ip <公网IP>）"
+    [[ "$EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$ ]] \
+      || die "邮箱格式不正确：$EMAIL"
+    ACCESS_HOST="$DOMAIN"
+    ACCESS_SCHEME="https"
+    ACCESS_PORT="443"
+    ACCESS_URL="https://${DOMAIN}"
+  fi
   [[ "$MAX_BODY_MB" =~ ^[1-9][0-9]*$ ]] || die "--max-body-mb 必须是 1-1024 的整数"
   (( MAX_BODY_MB >= 1 && MAX_BODY_MB <= 1024 )) || die "--max-body-mb 必须是 1-1024 的整数"
   if [[ -n "$ALLOW_CIDR" ]]; then
@@ -211,8 +277,21 @@ EOF
   [[ ! -e "$FRPS_UNIT" && ! -e "$CADDY_UNIT" ]] \
     || die "检测到已有 ticket-gateway 服务单元，为避免覆盖已停止；这是首次安装脚本"
 
-  if ss -ltn 2>/dev/null | tail -n +2 | awk '{print $4}' | grep -E ':(80|443|7000|7100)$' >/dev/null; then
-    die "TCP 80/443/7000/7100 中有端口已被占用，请先确认并释放"
+  if ss -ltn 2>/dev/null | tail -n +2 | awk '{print $4}' | grep -E ':(7000|7100)$' >/dev/null; then
+    die "TCP 7000/7100 中已有端口被占用，请先确认并释放"
+  fi
+  local web_pattern
+  if [[ "$MODE" == "ip" ]]; then
+    web_pattern=":${IP_PORT}$"
+  else
+    web_pattern=':(80|443)$'
+  fi
+  if ss -ltn 2>/dev/null | tail -n +2 | awk '{print $4}' | grep -E "$web_pattern" >/dev/null; then
+    if [[ "$MODE" == "ip" ]]; then
+      die "TCP ${IP_PORT} 已被占用，请换一个 --ip-port 或释放该端口"
+    else
+      die "TCP 80/443 已被占用，请先确认并释放"
+    fi
   fi
 }
 
@@ -331,7 +410,7 @@ write_frps_config() {
   local token="$1"
   install -d -m 0750 -g "$TGW_GROUP" /etc/ticket-gateway
   cat > "$FRPS_CONFIG" <<EOF
-# Managed by ticket-gateway cloud-install-centos7.sh (version 1.0.1)
+# Managed by ticket-gateway cloud-install-centos7.sh (version 1.1.0)
 bindPort = 7000
 proxyBindAddr = "127.0.0.1"
 maxPortsPerClient = 1
@@ -380,8 +459,33 @@ EOF
 }
 
 write_caddy_config() {
-  cat > "$CADDY_CONFIG" <<EOF
-# Managed by ticket-gateway cloud-install-centos7.sh (version 1.0.1)
+  if [[ "$MODE" == "ip" ]]; then
+    cat > "$CADDY_CONFIG" <<EOF
+# Managed by ticket-gateway cloud-install-centos7.sh (version 1.1.0)
+# IP + port mode: plain HTTP on :${IP_PORT}, no TLS certificate.
+{
+    auto_https off
+}
+
+:${IP_PORT} {
+    request_body {
+        max_size ${MAX_BODY_MB}MB
+    }
+
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:7100 {
+        transport http {
+            dial_timeout 10s
+            response_header_timeout 300s
+        }
+        flush_interval -1
+    }
+}
+EOF
+  else
+    cat > "$CADDY_CONFIG" <<EOF
+# Managed by ticket-gateway cloud-install-centos7.sh (version 1.1.0)
 {
     email $EMAIL
 }
@@ -402,6 +506,7 @@ $DOMAIN {
     }
 }
 EOF
+  fi
   chown root:"$TGW_GROUP" "$CADDY_CONFIG"
   chmod 0640 "$CADDY_CONFIG"
   /usr/local/bin/ticket-caddy validate --config "$CADDY_CONFIG" --adapter caddyfile \
@@ -411,7 +516,7 @@ EOF
 write_caddy_unit() {
   cat > "$CADDY_UNIT" <<EOF
 [Unit]
-Description=ticket-gateway Caddy HTTPS gateway
+Description=ticket-gateway Caddy gateway
 Documentation=https://caddyserver.com/docs/
 After=network-online.target
 Wants=network-online.target
@@ -445,8 +550,11 @@ EOF
 start_services() {
   log "启用 frps 和 Caddy..."
   systemctl daemon-reload
-  systemctl enable --now ticket-frps
-  systemctl enable --now ticket-caddy
+  # 不用 enable --now：兼容 CentOS 7 的 systemd 219。
+  systemctl enable ticket-frps
+  systemctl start ticket-frps
+  systemctl enable ticket-caddy
+  systemctl start ticket-caddy
   sleep 2
   systemctl is-active --quiet ticket-frps || {
     journalctl -u ticket-frps -n 50 --no-pager >&2 || true
@@ -454,7 +562,11 @@ start_services() {
   }
   systemctl is-active --quiet ticket-caddy || {
     journalctl -u ticket-caddy -n 60 --no-pager >&2 || true
-    die "ticket-caddy 未能正常运行（常见原因：80/443 被占用、DNS 未生效导致 ACME 失败）"
+    if [[ "$MODE" == "ip" ]]; then
+      die "ticket-caddy 未能正常运行（常见原因：TCP ${IP_PORT} 被占用或权限问题；查看上面的日志）"
+    else
+      die "ticket-caddy 未能正常运行（常见原因：80/443 被占用、DNS 未生效导致 ACME 失败）"
+    fi
   }
 }
 
@@ -473,10 +585,12 @@ build_offline_bundle() {
   fi
   cat > "$stage/gateway-client.env" <<EOF
 CLIENT_FRP_VERSION=$FRP_VERSION
-CLIENT_DOMAIN=$DOMAIN
+CLIENT_DOMAIN=$ACCESS_HOST
 CLIENT_TUNNEL_PORT=7000
 CLIENT_REMOTE_PORT=7100
 CLIENT_TOKEN=$token
+CLIENT_ACCESS_SCHEME=$ACCESS_SCHEME
+CLIENT_ACCESS_PORT=$ACCESS_PORT
 EOF
   chmod 0600 "$stage/gateway-client.env"
 
@@ -492,8 +606,14 @@ EOF
 configure_host_firewall() {
   if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
     log "检测到 firewalld 正在运行，补充放行规则..."
-    firewall-cmd --permanent --add-service=http >/dev/null
-    firewall-cmd --permanent --add-service=https >/dev/null
+    if [[ "$MODE" == "ip" ]]; then
+      firewall-cmd --permanent --add-port="${IP_PORT}/tcp" >/dev/null
+      log "firewalld 已放行 TCP ${IP_PORT}（公网访问入口）"
+    else
+      firewall-cmd --permanent --add-service=http >/dev/null
+      firewall-cmd --permanent --add-service=https >/dev/null
+      log "firewalld 已放行 http/https（80/443）"
+    fi
     if [[ -n "$ALLOW_CIDR" ]]; then
       firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"$ALLOW_CIDR\" port port=\"7000\" protocol=\"tcp\" accept" >/dev/null
       log "firewalld 已限制 7000 端口仅允许来源：$ALLOW_CIDR"
@@ -503,7 +623,11 @@ configure_host_firewall() {
     fi
     firewall-cmd --reload >/dev/null
   else
-    warn "未检测到运行中的 firewalld；请在云安全组放行 80、443，以及仅对离线出口 IP 放行 7000"
+    if [[ "$MODE" == "ip" ]]; then
+      warn "未检测到运行中的 firewalld；请在云安全组放行 TCP ${IP_PORT}，以及仅对离线出口 IP 放行 7000"
+    else
+      warn "未检测到运行中的 firewalld；请在云安全组放行 80、443，以及仅对离线出口 IP 放行 7000"
+    fi
   fi
 }
 
@@ -526,16 +650,29 @@ wait_for_certificate() {
 }
 
 print_success() {
+  local gateway_desc port_rule firewall_cleanup
+  if [[ "$MODE" == "ip" ]]; then
+    gateway_desc="HTTP ${IP_PORT} -> 127.0.0.1:7100（明文，无 TLS）"
+    port_rule="TCP ${IP_PORT}"
+    firewall_cleanup="  firewall-cmd --permanent --remove-port=${IP_PORT}/tcp
+  firewall-cmd --reload"
+  else
+    gateway_desc="HTTPS 443 -> 127.0.0.1:7100（证书自动续期）"
+    port_rule="TCP 443/80"
+    firewall_cleanup="  firewall-cmd --permanent --remove-service=http
+  firewall-cmd --permanent --remove-service=https
+  firewall-cmd --reload"
+  fi
   cat <<EOF
 
 ================ 云服务器端安装完成（CentOS 7 / Caddy）================
 
 公网访问地址（待离线服务器接入后可用）:
-  https://$DOMAIN
+  ${ACCESS_URL}
 
 云端组件:
   ticket-frps.service   active  （监听 TCP 7000，代理出口 127.0.0.1:7100）
-  ticket-caddy.service  active  （HTTPS 443 -> 127.0.0.1:7100，证书自动续期）
+  ticket-caddy.service  active  （${gateway_desc}）
   工单附件上限          ${MAX_BODY_MB} MB
 
 下一步，把以下文件从云服务器拷到你能够连接离线服务器的电脑：
@@ -549,9 +686,20 @@ print_success() {
 
 注意：
   * $BUNDLE_NAME 包含隧道密钥，按密码同等保管；安装成功后从云端和本地删除。
-  * 云安全组必须允许公网访问 TCP 443/80，并允许离线服务器出口访问 TCP 7000。
+  * 云安全组必须允许公网访问 ${port_rule}，并只允许离线服务器出口 IP 访问 TCP 7000。
   * 首次上线请用手机 4G/5G 网络验证：打开首页 -> 登录 -> 新建工单 ->
     上传附件 -> 提交 -> 管理后台能看到工单。
+EOF
+  if [[ "$MODE" == "ip" ]]; then
+    cat <<'EOF'
+
+[安全警告] 当前使用 IP + 端口明文 HTTP：
+  * 客户登录密码、Cookie、工单内容和附件在公网上未加密传输，存在被截获风险。
+  * 仅适用于低敏感数据或可信客户；强烈建议尽快绑定域名后改用 HTTPS。
+  * 无论是否使用 IP 模式，离线服务器到云端的 frp 隧道本身仍是 TLS 加密的。
+EOF
+  fi
+  cat <<EOF
 
 回滚命令（只在需要完全卸载本套件时执行）：
   systemctl disable --now ticket-frps ticket-caddy
@@ -562,9 +710,7 @@ print_success() {
   # 证书数据在 /var/lib/ticket-gateway/.local/share/caddy，随目录一起删除：
   rm -rf /var/lib/ticket-gateway
   # 删除 firewalld 放行规则（如已添加）：
-  firewall-cmd --permanent --remove-service=http
-  firewall-cmd --permanent --remove-service=https
-  firewall-cmd --reload
+${firewall_cleanup}
 ========================================================
 EOF
 }
@@ -587,7 +733,9 @@ main() {
   start_services
   build_offline_bundle "$token"
   configure_host_firewall
-  wait_for_certificate
+  if [[ "$MODE" != "ip" ]]; then
+    wait_for_certificate
+  fi
   print_success
 }
 

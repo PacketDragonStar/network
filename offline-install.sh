@@ -10,7 +10,7 @@
 #   sudo bash offline-install.sh --site-port 8080
 #   sudo bash offline-install.sh --site-port 8080 --config /path/gateway-client.env
 #
-# 版本：1.0.0
+# 版本：1.1.0（支持域名 HTTPS 和 公网IP+端口 HTTP 两种云端入口）
 
 set -Eeuo pipefail
 export LC_ALL=C
@@ -112,7 +112,7 @@ check_environment() {
     [[ -t 0 ]] || die "缺少 --site-port；非交互执行请显式传入"
     read -r -p "离线网站监听的 HTTP 端口（例如 8080）: " SITE_PORT
   fi
-  [[ "$SITE_PORT" =~ ^[0-9]+$ ]] || die "--site-port 必须是数字"
+  [[ "$SITE_PORT" =~ ^[1-9][0-9]*$ ]] || die "--site-port 必须是数字"
   (( SITE_PORT >= 1 && SITE_PORT <= 65535 )) || die "--site-port 必须在 1-65535 之间"
   [[ "$LOCAL_HOST" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
     || die "--local-host 仅支持 IPv4 或主机名（不支持 IPv6）"
@@ -122,6 +122,25 @@ check_environment() {
     || die "检测到已有 ticket-frpc 组件，为避免覆盖已停止；这是首次安装脚本"
 }
 
+is_ipv4() {
+  local ip="$1"
+  local o1 o2 o3 o4 octet
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  IFS=. read -r o1 o2 o3 o4 <<< "$ip"
+  for octet in "$o1" "$o2" "$o3" "$o4"; do
+    (( 10#$octet <= 255 )) || return 1
+  done
+  return 0
+}
+
+access_url_from_config() {
+  if [[ "$CLIENT_ACCESS_SCHEME" == "https" && "$CLIENT_ACCESS_PORT" == "443" ]]; then
+    printf 'https://%s' "$CLIENT_DOMAIN"
+  else
+    printf '%s://%s:%s' "$CLIENT_ACCESS_SCHEME" "$CLIENT_DOMAIN" "$CLIENT_ACCESS_PORT"
+  fi
+}
+
 load_config() {
   local key value
   CLIENT_FRP_VERSION=""
@@ -129,6 +148,8 @@ load_config() {
   CLIENT_TUNNEL_PORT=""
   CLIENT_REMOTE_PORT=""
   CLIENT_TOKEN=""
+  CLIENT_ACCESS_SCHEME="https"
+  CLIENT_ACCESS_PORT="443"
 
   while IFS='=' read -r key value || [[ -n "$key" ]]; do
     value="${value%$'\r'}"
@@ -139,18 +160,29 @@ load_config() {
       CLIENT_TUNNEL_PORT)  CLIENT_TUNNEL_PORT="$value" ;;
       CLIENT_REMOTE_PORT)  CLIENT_REMOTE_PORT="$value" ;;
       CLIENT_TOKEN)        CLIENT_TOKEN="$value" ;;
+      CLIENT_ACCESS_SCHEME) CLIENT_ACCESS_SCHEME="$value" ;;
+      CLIENT_ACCESS_PORT)   CLIENT_ACCESS_PORT="$value" ;;
       *) die "配置文件包含未知字段：$key" ;;
     esac
   done < "$CONFIG_FILE"
 
   [[ "$CLIENT_FRP_VERSION" == "$FRP_VERSION" ]] \
     || die "离线包版本 ($CLIENT_FRP_VERSION) 与本脚本 ($FRP_VERSION) 不一致"
-  CLIENT_DOMAIN="$(printf '%s' "$CLIENT_DOMAIN" | tr '[:upper:]' '[:lower:]')"
-  [[ "$CLIENT_DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] \
-    || die "配置中的 CLIENT_DOMAIN 不合法"
+  if ! is_ipv4 "$CLIENT_DOMAIN"; then
+    CLIENT_DOMAIN="$(printf '%s' "$CLIENT_DOMAIN" | tr '[:upper:]' '[:lower:]')"
+    [[ "$CLIENT_DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] \
+      || die "配置中的 CLIENT_DOMAIN 不合法（应为域名或 IPv4 地址）"
+  fi
   [[ "$CLIENT_TUNNEL_PORT" == "7000" ]] || die "配置中的 CLIENT_TUNNEL_PORT 应为 7000"
   [[ "$CLIENT_REMOTE_PORT" == "7100" ]] || die "配置中的 CLIENT_REMOTE_PORT 应为 7100"
   [[ "$CLIENT_TOKEN" =~ ^[0-9a-f]{64}$ ]] || die "配置中的 CLIENT_TOKEN 格式不合法"
+  [[ "$CLIENT_ACCESS_SCHEME" == "http" || "$CLIENT_ACCESS_SCHEME" == "https" ]] \
+    || die "配置中的 CLIENT_ACCESS_SCHEME 只能是 http 或 https"
+  [[ "$CLIENT_ACCESS_PORT" =~ ^[1-9][0-9]*$ ]] \
+    || die "配置中的 CLIENT_ACCESS_PORT 不合法"
+  (( CLIENT_ACCESS_PORT >= 1 && CLIENT_ACCESS_PORT <= 65535 )) \
+    || die "配置中的 CLIENT_ACCESS_PORT 必须在 1-65535 之间"
+  ACCESS_URL="$(access_url_from_config)"
 }
 
 probe_local_site() {
@@ -309,20 +341,20 @@ public_self_check() {
   local code=""
   [[ "$NO_WAIT" -eq 1 ]] && return 0
   if ! command -v curl >/dev/null 2>&1; then
-    warn "离线服务器没有 curl，跳过公网自检；请用手机浏览器验证 https://${CLIENT_DOMAIN}/"
+    warn "离线服务器没有 curl，跳过公网自检；请用手机浏览器验证 ${ACCESS_URL}/"
     return 0
   fi
 
-  log "等待隧道建立，并从本机尝试访问 https://${CLIENT_DOMAIN}/ ..."
+  log "等待隧道建立，并从本机尝试访问 ${ACCESS_URL}/ ..."
   sleep 3
   code="$(curl --silent --show-error --output /dev/null \
     --connect-timeout 8 --max-time 25 --write-out '%{http_code}' \
-    "https://${CLIENT_DOMAIN}/" 2>/dev/null || true)"
+    "${ACCESS_URL}/" 2>/dev/null || true)"
   if [[ -n "$code" && "$code" != "000" ]]; then
     log "公网自检返回 HTTP $code，链路已通。"
   else
-    warn "离线服务器本机无法完成公网自检（可能是 DNS 或出站 443 限制），这不代表隧道一定失败。"
-    warn "请立即用手机 4G/5G 打开 https://${CLIENT_DOMAIN}/ 验证；也可在云端执行："
+    warn "离线服务器本机无法完成公网自检（可能是 DNS 或出站 ${CLIENT_ACCESS_PORT} 限制），这不代表隧道一定失败。"
+    warn "请立即用手机 4G/5G 打开 ${ACCESS_URL}/ 验证；也可在云端执行："
     warn "  journalctl -u ticket-frps -n 50 --no-pager"
   fi
 }
@@ -333,7 +365,7 @@ print_success() {
 ================ 离线服务器端安装完成 ================
 
 公网访问地址:
-  https://${CLIENT_DOMAIN}
+  ${ACCESS_URL}
 
 本地隧道:
   ticket-frpc.service  active
@@ -341,7 +373,7 @@ print_success() {
   云端入口             ${CLIENT_DOMAIN}:7000（TLS + token）
 
 现在请用手机 4G/5G 网络完成最终验收：
-  1. 打开 https://${CLIENT_DOMAIN}/，确认页面和静态资源正常；
+  1. 打开 ${ACCESS_URL}/，确认页面和静态资源正常；
   2. 登录后新建工单、上传附件并提交；
   3. 确认管理后台能看到该工单及附件；
   4. 检查登录、退出、密码重置等跳转是否仍指向内网地址。
@@ -349,8 +381,8 @@ print_success() {
 排障命令:
   systemctl status ticket-frpc --no-pager
   journalctl -u ticket-frpc -n 80 --no-pager
-  # 云服务器上：
-  systemctl status ticket-frps nginx --no-pager
+  # 云服务器上（CentOS 7 是 ticket-caddy，Debian/Ubuntu 是 nginx）：
+  systemctl status ticket-frps ticket-caddy --no-pager
   journalctl -u ticket-frps -n 80 --no-pager
 
 离线端回滚命令（只在需要完全卸载本套件时执行）:
@@ -360,6 +392,15 @@ print_success() {
   rm -rf /etc/ticket-gateway
 ======================================================
 EOF
+  if [[ "$CLIENT_ACCESS_SCHEME" == "http" ]]; then
+    cat <<EOF
+
+[安全警告] 当前公网入口是明文 HTTP：${ACCESS_URL}
+  * 客户登录密码、Cookie、工单内容和附件在公网上未加密传输，存在被截获风险。
+  * 仅适用于低敏感数据或可信客户；强烈建议尽快绑定域名后改用 HTTPS。
+  * 离线服务器到云端的 frp 隧道本身仍是 TLS 加密的，但浏览器到云端的这一段没有加密。
+EOF
+  fi
 }
 
 main() {

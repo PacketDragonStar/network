@@ -1,7 +1,7 @@
 # ticket-gateway 测试报告
 
 测试日期：2026-12-31（Asia/Shanghai）  
-套件版本：1.0.3（新增 install.sh 自动分发入口）  
+套件版本：1.1.0（新增无域名 IP+9002 明文 HTTP 入口）  
 frp 版本：0.73.0（2026-12-29 发布）
 
 ## 结论摘要
@@ -14,6 +14,9 @@ frp 版本：0.73.0（2026-12-29 发布）
 | ShellCheck | **通过**：ShellCheck 0.10.0，`-x -S style`，四个脚本（含 install.sh）共 0 条告警 |
 | 输入校验/配置解析单元测试 | **通过** |
 | install.sh 操作系统分发测试 | **通过**：centos7/ubuntu/debian/rocky 分别选中 cloud-install-centos7.sh / cloud-install.sh，未知系统和缺失 /etc/os-release 正确报错 |
+| IP+端口模式输入校验 | **通过**：`--ip-port 9002 --public-ip 203.0.113.10` → `http://203.0.113.10:9002`；内网 IP、非法 IPv4、<1024 端口、7000/7100 冲突端口、同时给出域名与 IP、缺失 public-ip 均被拒绝；原域名模式仍通过 |
+| IP+端口模式离线配置解析 | **通过**：env 中 IP + http + 9002 → ACCESS_URL 正确；旧域名 env（无新字段）默认 https:443 向后兼容；坏 IPv4 / scheme / port 被拒绝 |
+| Caddy `:端口` IP 模式 Caddyfile | **通过**：实际 Caddy 2.11.9 `validate` 输出 `Valid configuration` 且日志显示 `automatic HTTPS is completely disabled for server`；本机回环启动 Caddy :18081 反代后端，GET HTTP 200 返回正确内容 |
 | frp 配置字段校验 | **通过**：用实际 frp 0.73.0 的 `frps verify` / `frpc verify` 校验生产模板 |
 | Caddyfile 校验 | **通过**：生产模板（HTTPS + 自动证书 + request_body 20MB + 反代 127.0.0.1:7100）经实际 Caddy 2.11.9 `validate` 输出 `Valid configuration` |
 | Nginx → frps ← frpc → 模拟工单站点的端到端测试（Debian 路径） | **通过**：GET 200；提交 2,097,525 字节 multipart（含 2 MiB 附件），HTTP 201，接收字节完全一致 |
@@ -66,7 +69,7 @@ bash -n ticket-gateway-kit/install.sh                 -> OK
 bash -n ticket-gateway-kit/cloud-install.sh           -> OK
 bash -n ticket-gateway-kit/cloud-install-centos7.sh   -> OK
 bash -n ticket-gateway-kit/offline-install.sh         -> OK
-shellcheck -x -S style 三个脚本 -> 0 条告警
+shellcheck -x -S style 四个脚本 -> 0 条告警
 Ubuntu WSL: bash -n cloud-install.sh && bash -n offline-install.sh -> OK
 ```
 
@@ -78,6 +81,7 @@ Ubuntu WSL: bash -n cloud-install.sh && bash -n offline-install.sh -> OK
 - 带空格的域名、非法邮箱、带 `;rm` 的伪 CIDR 注入串、超出范围的附件大小均被拒绝。
 - 离线 `gateway-client.env` 正确解析版本、域名、端口和 64 位十六进制 token。
 - 未知配置字段、非法 token 被拒绝。
+- IP+端口模式（v1.1.0）的 `MODE=ip`、`ACCESS_URL` 和离线 env 的 `CLIENT_ACCESS_SCHEME/CLIENT_ACCESS_PORT` 解析通过；原域名模式回归通过。
 
 `install.sh` 分发逻辑（`pick_installer`）用构造的 os-release 文件测试：
 
@@ -145,6 +149,12 @@ frpc: the configuration file frpc.toml syntax is ok
 - **22 MiB 超限上传被拒绝**：`request_body max_size 20MB` 生效，但 Caddy 对流式超限请求体的表现是**直接断开连接**（客户端报 ConnectionAbortedError/ConnectionResetError），而不是返回干净的 HTTP 413。浏览器端表现为上传失败/连接被重置，这是预期内的保护行为；如需给用户更友好的 413 页面，需要在应用层提前限制附件大小。
 - 本机测试中 Caddy 报的 `AppData\Roaming\Caddy` 存储告警是 Windows 沙箱限制所致；生产环境由 systemd 单元的 `XDG_DATA_HOME=/var/lib/ticket-gateway/.local/share` 接管，不受影响。
 
+### 5.4 IP + 端口模式（v1.1.0 新增）
+
+- 生产 Caddyfile 的 IP 模式模板：全局 `auto_https off`，站点地址为 `:端口`（无主机名、无 TLS），其余 `request_body max_size`、`encode zstd gzip`、`reverse_proxy` 配置与已验证的 HTTPS 模板一致。用真实 Caddy 2.11.9 `validate` 验证通过（测试端口 18081），并实际启动 Caddy 在 `:18081` 以明文 HTTP 反代本机后端，`GET /` 返回 HTTP 200 且内容正确，确认 `:端口` 被解释为 HTTP 而非尝试 ACME/HTTPS。
+- 生成离线 env 时新增 `CLIENT_ACCESS_SCHEME=http`、`CLIENT_ACCESS_PORT=9002`；离线脚本 `public_self_check` 与成功提示改为访问 `http://IP:9002/`，frpc 的 `serverAddr` 接受 IPv4 或域名。
+- 未在真实云服务器上验证云安全组 9002 放行、firewalld 的 9002 规则以及域名/IP 模式切换；这些属于真实主机环境项。
+
 ## 6. 未覆盖或需要你环境确认的部分
 
 以下内容**没有**声称已在本会话中于真实服务器执行：
@@ -159,7 +169,7 @@ frpc: the configuration file frpc.toml syntax is ok
 
 安装脚本 exit 0 只代表“组件已就位”。最终应以以下四项同时满足为完成标准：
 
-- 云上 `ticket-frps`、`nginx` 为 active，证书有效且自动续期定时器正常。
+- 云上 `ticket-frps`、`nginx`（Debian）或 `ticket-caddy`（CentOS）为 active；域名模式证书有效且自动续期正常；IP+端口模式 `http://公网IP:9002` 可访问。
 - 离线 `ticket-frpc` 为 active，日志出现 `login to server success`。
-- 手机蜂窝网络访问 `https://域名/` 正常、无证书警告。
+- 手机蜂窝网络访问 `https://域名/` 正常、无证书警告；或 IP 模式访问 `http://公网IP:9002/` 正常（接受明文 HTTP 的风险）。
 - 用真实账号提交一张带附件的测试工单，管理员后台能看到并下载该附件。

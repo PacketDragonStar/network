@@ -7,11 +7,14 @@
 #   CentOS/RHEL 7 系（含
 #   Rocky/AlmaLinux/fedora）   -> cloud-install-centos7.sh  （frps + Caddy）
 #
-# 所有参数原样转发，例如：
+# 所有参数原样转发，例如（有域名）：
 #   sudo bash install.sh --domain tickets.example.com \
 #     --email admin@example.com --allow-cidr 203.0.113.10/32
+# 或（无域名，仅 CentOS 7 安装器支持）：
+#   sudo bash install.sh --ip-port 9002 --public-ip 1.2.3.4 \
+#     --allow-cidr 203.0.113.10/32
 #
-# 版本：1.0.3
+# 版本：1.1.0
 
 set -Eeuo pipefail
 export LC_ALL=C
