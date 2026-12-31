@@ -1,6 +1,6 @@
 # ticket-gateway 一键部署套件
 
-版本：1.0.2  
+版本：1.0.3  
 测试记录：2026-12-31（详见同目录 `TEST-REPORT.md`）
 
 这套脚本把低配云服务器作为**公网 HTTPS 入口和加密反向隧道服务端**，离线服务器只主动向云服务器建立一条出站隧道。网站、数据库、工单和附件全部留在离线服务器，云端不保存业务数据。
@@ -68,13 +68,18 @@ curl -I http://127.0.0.1:8080/
 
 ## 第一步：云服务器安装
 
-**CentOS/RHEL 7 系（含 Rocky/AlmaLinux）专用的命令在 `cloud-install-centos7.sh`**，流程与下文完全一致，只需把命令名替换：
+**推荐入口是 `install.sh`**：它自动识别系统——Debian/Ubuntu 转到 `cloud-install.sh`（Nginx + Certbot），CentOS/RHEL 7 系转到 `cloud-install-centos7.sh`（frps + Caddy），两个平台的命令完全相同。
+
+> **如果你看到过这个报错：`本脚本仅支持 Debian/Ubuntu；当前系统：CentOS Linux 7 (Core)`**  
+> 原因是运行了 Debian 版的 `cloud-install.sh`，或者本地还是旧版本（没有 CentOS 7 脚本）。先更新到 v1.0.3（见下方命令），然后统一使用 `install.sh` 即可。仓库解开后所有文件都在 `/root/ticket-gateway/` 下，**没有** `ticket-gateway-kit` 子目录。
+
+登录云服务器后执行：
 
 ```bash
-git clone --depth 1 --branch v1.0.2 \
+git clone --depth 1 --branch v1.0.3 \
   https://github.com/PacketDragonStar/network.git /root/ticket-gateway
 cd /root/ticket-gateway
-sudo bash cloud-install-centos7.sh \
+sudo bash install.sh \
   --domain tickets.example.com \
   --email admin@example.com \
   --allow-cidr 203.0.113.10/32
@@ -87,72 +92,44 @@ sudo bash cloud-install-centos7.sh \
 - 预下载缓存参数多了 `--caddy-cache`（目录里放 `caddy_2.11.9_linux_amd64.tar.gz` 和 `caddy_2.11.9_linux_arm64.tar.gz`），与 `--frp-cache` 用法相同。
 - systemd 服务是 `ticket-frps` 和 `ticket-caddy` 两个；`systemctl is-active ticket-frps ticket-caddy` 应输出两行 `active`。
 
-以下 Debian/Ubuntu 流程继续使用 `cloud-install.sh`：
-
-### 方式 A：云服务器能访问 GitHub（推荐，Debian/Ubuntu）
-
-套件已发布到 GitHub，固定使用 `v1.0.2` 标签，避免以后更新造成命令行为变化：
-
-```text
-https://github.com/PacketDragonStar/network
-```
-
-登录云服务器后直接执行：
-
-```bash
-git clone --depth 1 --branch v1.0.2 \
-  https://github.com/PacketDragonStar/network.git /root/ticket-gateway
-cd /root/ticket-gateway
-sudo bash cloud-install.sh \
-  --domain tickets.example.com \
-  --email admin@example.com \
-  --allow-cidr 203.0.113.10/32
-```
-
-如果云服务器能下载 GitHub 文件但没有安装 git，也可以直接下载仓库的版本归档（约 40 KB）：
+如果云服务器没有安装 git，也可以直接下载仓库的版本归档（约 50 KB）：
 
 ```bash
 mkdir -p /root/ticket-gateway
 curl -fL \
-  https://github.com/PacketDragonStar/network/archive/refs/tags/v1.0.2.tar.gz \
-  -o /tmp/ticket-gateway-v1.0.2.tar.gz
-tar xzf /tmp/ticket-gateway-v1.0.2.tar.gz \
+  https://github.com/PacketDragonStar/network/archive/refs/tags/v1.0.3.tar.gz \
+  -o /tmp/ticket-gateway-v1.0.3.tar.gz
+tar xzf /tmp/ticket-gateway-v1.0.3.tar.gz \
   --strip-components=1 -C /root/ticket-gateway
 cd /root/ticket-gateway
-sudo bash cloud-install.sh \
+sudo bash install.sh \
   --domain tickets.example.com \
   --email admin@example.com \
   --allow-cidr 203.0.113.10/32
 ```
 
-套件文件校验值在仓库根目录的 `SHA256SUMS.txt` 中。无论采用哪种方式，云服务器仍须能访问 GitHub Releases 下载 frp 0.73.0（或按后文用 `--frp-cache` 提供预下载包）。
+如果无法在线获取，可手动上传套件目录后同样执行 `sudo bash install.sh ...`。
 
-### 方式 B：手动上传套件（Debian/Ubuntu）
+### CentOS 7 与 Debian/Ubuntu 的差异
 
-把整个 `ticket-gateway-kit` 目录传到云服务器，例如在本地电脑的 PowerShell 中：
+以下差异说明按平台分开；其余流程（参数、离线包、离线安装、验收）完全一致。套件文件校验值在仓库根目录的 `SHA256SUMS.txt` 中。无论哪种平台，云服务器都须能访问 GitHub Releases 下载 frp 0.73.0（或按后文用 `--frp-cache` 提供预下载包）。
 
-```powershell
-scp -r .\ticket-gateway-kit root@<云服务器公网IP>:/root/
-```
+**CentOS/RHEL 7 系（cloud-install-centos7.sh）**
 
-登录云服务器后执行：
-
-```bash
-cd /root/ticket-gateway-kit
-sudo bash cloud-install.sh \
-  --domain tickets.example.com \
-  --email admin@example.com \
-  --allow-cidr 203.0.113.10/32
-```
+- HTTPS 网关是 Caddy（不是 Nginx），证书由 Caddy 自动向 Let's Encrypt/ZeroSSL 申请并续期，**不需要 certbot**；失败排障用 `journalctl -u ticket-caddy -n 80 --no-pager`。
+- 本机防火墙用 firewalld 放行 http/https，并用 rich rule 把 7000 限制到 `--allow-cidr`。
+- 预下载缓存参数多了 `--caddy-cache`（目录里放 `caddy_2.11.9_linux_amd64.tar.gz` 和 `caddy_2.11.9_linux_arm64.tar.gz`），与 `--frp-cache` 用法相同。
+- systemd 服务是 `ticket-frps` 和 `ticket-caddy` 两个；`systemctl is-active ticket-frps ticket-caddy` 应输出两行 `active`。
+- 脚本默认不执行 yum，不受 CentOS 7 官方源下线影响；只有 curl/tar 等基础命令缺失时才尝试 yum，失败会给出 vault 源修复提示。
 
 参数说明：
 
 - `--domain`：公网访问域名，必须已完成 A 记录。
 - `--email`：Let's Encrypt 注册邮箱，也会用于证书到期提醒。
-- `--allow-cidr`：离线服务器的公网出口 IP/网段。若本机启用了 UFW，脚本会用此限制 7000；未启用 UFW 时仍必须在云安全组手动限制。
+- `--allow-cidr`：离线服务器的公网出口 IP/网段。若本机启用了 UFW 或 firewalld，脚本会用此限制 7000；未启用时仍必须在云安全组手动限制。
 - `--max-body-mb`：工单附件上限，默认 20 MB，可按需改成 1–1024 的整数。客户页面、应用自身的上传限制也要相应调整。
 
-脚本会安装并配置：
+**Debian/Ubuntu（cloud-install.sh）会安装并配置：**
 
 - `ticket-frps.service`：frps 0.73.0，仅接受 TLS 连接和随机 token，最多允许每个客户端绑定一个代理端口，只允许远端端口 7100，代理监听在 `127.0.0.1:7100`。
 - `nginx` + `certbot`：Nginx 80 端口反向代理 `127.0.0.1:7100`，随后用 Let's Encrypt 申请证书、配置 443 和 HTTP→HTTPS 跳转。
@@ -172,7 +149,7 @@ frp_0.73.0_linux_arm64.tar.gz
 官方下载链接、实际测试状态和 SHA-256 见 `TEST-REPORT.md`。然后执行安装时加上：
 
 ```bash
-sudo bash cloud-install.sh \
+sudo bash install.sh \
   --domain tickets.example.com \
   --email admin@example.com \
   --allow-cidr 203.0.113.10/32 \
@@ -202,6 +179,8 @@ systemctl list-timers certbot.timer --no-pager
 ```
 
 `systemctl is-active ticket-frps nginx` 应输出两行 `active`。证书自动续期由 `certbot.timer` 负责。
+
+CentOS 7 上对应为 `systemctl is-active ticket-frps ticket-caddy` 输出两行 `active`，证书续期内置于 `ticket-caddy`，无需 certbot.timer。
 
 若证书申请失败：检查 DNS、80 端口的安全组/防火墙、ICP 备案，然后只需在云服务器重新执行：
 
@@ -336,6 +315,8 @@ shred -u offline-bundle.tar.gz
 
 **云服务器：**
 
+Debian/Ubuntu（Nginx 路径）：
+
 ```bash
 sudo systemctl disable --now ticket-frps
 sudo rm -f /etc/nginx/conf.d/ticket-gateway.conf
@@ -348,6 +329,21 @@ sudo rm -rf /root/ticket-gateway-bundle
 # 确认没有其他站点使用该证书后，才删除证书：
 # sudo certbot delete --cert-name tickets.example.com
 # 如果 Nginx 是本套件首次安装且没有别的站点，可再执行：sudo systemctl disable --now nginx
+```
+
+CentOS/RHEL 7 系（Caddy 路径）：
+
+```bash
+sudo systemctl disable --now ticket-frps ticket-caddy
+sudo rm -f /etc/ticket-gateway/frps.toml /etc/ticket-gateway/Caddyfile
+sudo rm -f /etc/systemd/system/ticket-frps.service /etc/systemd/system/ticket-caddy.service
+sudo rm -f /usr/local/bin/ticket-frps /usr/local/bin/ticket-caddy
+sudo systemctl daemon-reload
+sudo rm -rf /root/ticket-gateway-bundle /var/lib/ticket-gateway
+# 删除 firewalld 放行规则（如已添加）：
+sudo firewall-cmd --permanent --remove-service=http
+sudo firewall-cmd --permanent --remove-service=https
+sudo firewall-cmd --reload
 ```
 
 **离线服务器：**
@@ -367,6 +363,7 @@ sudo rm -rf /etc/ticket-gateway
 
 | 文件 | 用途 |
 |---|---|
+| `install.sh` | 云服务器安装入口，自动识别系统并分发到对应安装器 |
 | `cloud-install.sh` | 云服务器一键安装，需 root、systemd、apt；生成离线包 |
 | `cloud-install-centos7.sh` | CentOS/RHEL 7 系云服务器一键安装（frps + Caddy，默认不用 yum） |
 | `offline-install.sh` | 离线服务器一键安装，使用包内 frpc；不需 apt/外网下载 |

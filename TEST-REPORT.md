@@ -1,7 +1,7 @@
 # ticket-gateway 测试报告
 
 测试日期：2026-12-31（Asia/Shanghai）  
-套件版本：1.0.2（新增 CentOS 7 支持）  
+套件版本：1.0.3（新增 install.sh 自动分发入口）  
 frp 版本：0.73.0（2026-12-29 发布）
 
 ## 结论摘要
@@ -11,8 +11,9 @@ frp 版本：0.73.0（2026-12-29 发布）
 | frp 官方下载链接能否下载到真实文件 | **通过**：linux_amd64、linux_arm64 两个安装脚本依赖的包均实际下载，HTTP 200，SHA-256 与官方 `frp_sha256_checksums.txt` 完全一致 |
 | Caddy 官方下载链接能否下载到真实文件 | **通过**：linux_amd64、linux_arm64、windows_amd64（仅用于本机测试）均实际下载，HTTP 200；SHA-256 与 GitHub Release API 资产 digest 一致，SHA-512 与官方 `caddy_2.11.9_checksums.txt` 一致 |
 | 脚本语法 | **通过**：Bash 5.2.26 `bash -n` |
-| ShellCheck | **通过**：ShellCheck 0.10.0，`-x -S style`，三个安装脚本共 0 条告警 |
+| ShellCheck | **通过**：ShellCheck 0.10.0，`-x -S style`，四个脚本（含 install.sh）共 0 条告警 |
 | 输入校验/配置解析单元测试 | **通过** |
+| install.sh 操作系统分发测试 | **通过**：centos7/ubuntu/debian/rocky 分别选中 cloud-install-centos7.sh / cloud-install.sh，未知系统和缺失 /etc/os-release 正确报错 |
 | frp 配置字段校验 | **通过**：用实际 frp 0.73.0 的 `frps verify` / `frpc verify` 校验生产模板 |
 | Caddyfile 校验 | **通过**：生产模板（HTTPS + 自动证书 + request_body 20MB + 反代 127.0.0.1:7100）经实际 Caddy 2.11.9 `validate` 输出 `Valid configuration` |
 | Nginx → frps ← frpc → 模拟工单站点的端到端测试（Debian 路径） | **通过**：GET 200；提交 2,097,525 字节 multipart（含 2 MiB 附件），HTTP 201，接收字节完全一致 |
@@ -61,6 +62,7 @@ frp 版本：0.73.0（2026-12-29 发布）
 环境：Git for Windows Bash 5.2.26；ShellCheck 0.10.0；另在已有 Ubuntu WSL 内复核 Linux Bash 语法。
 
 ```
+bash -n ticket-gateway-kit/install.sh                 -> OK
 bash -n ticket-gateway-kit/cloud-install.sh           -> OK
 bash -n ticket-gateway-kit/cloud-install-centos7.sh   -> OK
 bash -n ticket-gateway-kit/offline-install.sh         -> OK
@@ -70,12 +72,25 @@ Ubuntu WSL: bash -n cloud-install.sh && bash -n offline-install.sh -> OK
 
 脚本内所有外部下载 URL 只有上表中的 linux_amd64、linux_arm64 两个 frp 压缩包；校验值写死在脚本中。离线端不下载任何外部文件。
 
-## 3. 输入校验与配置解析测试
+## 3. 输入校验、配置解析与系统分发测试
 
 - 合法域名 `Tickets.Example.COM.` 被规范化为 `tickets.example.com` 并通过。
 - 带空格的域名、非法邮箱、带 `;rm` 的伪 CIDR 注入串、超出范围的附件大小均被拒绝。
 - 离线 `gateway-client.env` 正确解析版本、域名、端口和 64 位十六进制 token。
 - 未知配置字段、非法 token 被拒绝。
+
+`install.sh` 分发逻辑（`pick_installer`）用构造的 os-release 文件测试：
+
+| 输入 | 结果 |
+|---|---|
+| `ID=centos`、`VERSION_ID=7` | 输出 `cloud-install-centos7.sh` |
+| `ID=rocky` | 输出 `cloud-install-centos7.sh` |
+| `ID=ubuntu` | 输出 `cloud-install.sh` |
+| `ID=debian` | 输出 `cloud-install.sh` |
+| `ID=opensuse-leap` | 报错“无法识别的操作系统”（退出码 1） |
+| 文件不存在 | 报错“无法读取 /etc/os-release”（退出码 1） |
+
+两个真实安装器脚本在本地无法直接执行（需要 root 与真实 systemd），因此 `exec bash $SCRIPT_DIR/$script` 这条路径通过 shellcheck 与 bash -n 静态验证，未在本机实际 exec。
 
 ## 4. frp 0.73.0 配置校验
 
